@@ -1,0 +1,9 @@
+﻿/target/
+*.dat
+*.jsonl
+*.log
+favorites.json
+settings.json
+.env
+Thumbs.db
+.DS_Store

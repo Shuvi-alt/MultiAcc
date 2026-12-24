@@ -17,7 +17,10 @@ mod webhook;
 mod window_mgr;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
@@ -62,11 +65,17 @@ const DEFAULT_MAKE_FRIENDS_DELAY_SECS: u64 = 10;
 const MAKE_FRIENDS_CANCEL_TICK: Duration = Duration::from_millis(250);
 const SERVER_CACHE_TTL: Duration = Duration::from_secs(60);
 const REJOIN_SLEEP_TICK: Duration = Duration::from_millis(250);
+const REJOIN_LOCAL_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const REJOIN_PRESENCE_POLL: Duration = Duration::from_secs(30);
+const REJOIN_LOG_GRACE_PERIOD: Duration = Duration::from_secs(30);
 const REJOIN_GRACE_PERIOD: Duration = Duration::from_secs(60);
-const REJOIN_ACCOUNT_COOLDOWN: Duration = Duration::from_secs(90);
+const REJOIN_ACCOUNT_COOLDOWN: Duration = Duration::from_secs(60);
+const REJOIN_REPLACE_WAIT: Duration = Duration::from_secs(1);
+const LOG_TAIL_MAX_BYTES: u64 = 32 * 1024;
 const ACTIVE_SESSION_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const LOG_MATCH_INITIAL_DELAY: Duration = Duration::from_secs(2);
 const TRAY_HIDE_GRACE: Duration = Duration::from_secs(3);
+const TRAY_STARTUP_GRACE: Duration = Duration::from_secs(20);
 
 fn load_app_icon() -> Option<egui::IconData> {
     let bytes = include_bytes!("../assets/icon.png");
@@ -142,6 +151,7 @@ struct ValidationMessage {
 struct LaunchMessage {
     user_id: u64,
     username: String,
+    raw_input: String,
     cleaned_items: Option<usize>,
     resolved_target: Option<LaunchTarget>,
     result: Result<LaunchOutcome, String>,
@@ -149,7 +159,10 @@ struct LaunchMessage {
 
 enum BulkLaunchEvent {
     ResolvingShareLink,
-    TargetResolved(LaunchTarget),
+    TargetResolved {
+        raw_input: String,
+        target: LaunchTarget,
+    },
     CheckingAccess {
         total: usize,
     },
@@ -222,7 +235,13 @@ enum SessionCheckEvent {
 
 enum RejoinEvent {
     ResolvingShareLink,
+    ShareLinkResolved {
+        raw_input: String,
+        result: Result<LaunchTarget, String>,
+    },
     PresenceUpdate(HashMap<u64, PresenceStatus>),
+    SessionReplaced(SessionRecord),
+    SessionExited(SessionRecord),
     Relaunching {
         user_id: u64,
         username: String,
@@ -231,7 +250,6 @@ enum RejoinEvent {
         user_id: u64,
         username: String,
         place_id: u64,
-        child: Option<std::process::Child>,
     },
     NextTimerTick {
         remaining_secs: u64,
@@ -265,6 +283,7 @@ struct MonitoredAccount {
     user_id: u64,
     username: String,
     cookie: String,
+    browser_tracker_id: String,
     offline_streak: u8,
     grace_until: Instant,
     last_rejoin_at: Option<Instant>,
@@ -347,10 +366,18 @@ struct ActiveSession {
     username: String,
     place_id: u64,
     started_at: u64,
+    started_ms: Option<i64>,
     started_instant: Instant,
     child: std::process::Child,
     seen_visible_window: bool,
     hidden_since: Option<Instant>,
+    log_path: Option<PathBuf>,
+}
+
+#[derive(Default)]
+struct SharedSessionState {
+    sessions: Vec<ActiveSession>,
+    recently_exited: HashMap<u64, Instant>,
 }
 
 struct PresenceFetchResult {
@@ -402,11 +429,13 @@ struct MultiAccApp {
     show_history_drawer: bool,
     show_alerts_drawer: bool,
     history_filter: HistoryFilter,
-    active_sessions: Vec<ActiveSession>,
-    seen_visible_roblox_pids: HashSet<u32>,
-    hidden_roblox_pids: HashMap<u32, Instant>,
+    active_sessions: Arc<Mutex<SharedSessionState>>,
+    seen_visible_roblox_pids: HashMap<u32, Option<i64>>,
+    hidden_roblox_pids: HashMap<u32, (Instant, Option<i64>)>,
     history_records: Vec<SessionRecord>,
     last_session_poll: Instant,
+    auto_rejoin_resolving: bool,
+    resolved_target_cache: Option<(String, LaunchTarget)>,
     friends_account_id: Option<u64>,
     friends_list: Vec<FriendInfo>,
     friends_loaded_for: Option<u64>,
@@ -530,11 +559,13 @@ impl MultiAccApp {
             show_history_drawer: false,
             show_alerts_drawer: false,
             history_filter: HistoryFilter::All,
-            active_sessions: Vec::new(),
-            seen_visible_roblox_pids: HashSet::new(),
+            active_sessions: Arc::new(Mutex::new(SharedSessionState::default())),
+            seen_visible_roblox_pids: HashMap::new(),
             hidden_roblox_pids: HashMap::new(),
             history_records,
             last_session_poll: Instant::now(),
+            auto_rejoin_resolving: false,
+            resolved_target_cache: None,
             friends_account_id: None,
             friends_list: Vec::new(),
             friends_loaded_for: None,
@@ -2250,19 +2281,73 @@ impl MultiAccApp {
         }
     }
 
+    fn sync_resolved_target_cache(&mut self) {
+        let current = self.target_input.trim();
+        if let Some((cached_input, _)) = &self.resolved_target_cache
+            && cached_input != current
+        {
+            self.resolved_target_cache = None;
+        }
+    }
+
+    fn cached_target_for(&self, raw_input: &str) -> Option<LaunchTarget> {
+        let trimmed = raw_input.trim();
+        self.resolved_target_cache
+            .as_ref()
+            .filter(|(cached_input, _)| cached_input == trimmed)
+            .map(|(_, target)| target.clone())
+    }
+
+    fn cache_resolved_target(&mut self, raw_input: &str, target: LaunchTarget) {
+        let trimmed = raw_input.trim();
+        if !trimmed.is_empty() && self.target_input.trim() == trimmed {
+            self.resolved_target_cache = Some((trimmed.to_string(), target));
+        }
+    }
+
+    fn run_kill_tray_now(&mut self) {
+        match window_mgr::kill_background_tray_roblox() {
+            Ok(0) => {
+                self.feedback = Some(Feedback::Info(
+                    "No hidden tray Roblox processes found.".to_string(),
+                ));
+            }
+            Ok(1) => {
+                self.feedback = Some(Feedback::Success(
+                    "Closed 1 hidden tray Roblox process.".to_string(),
+                ));
+            }
+            Ok(n) => {
+                self.feedback = Some(Feedback::Success(format!(
+                    "Closed {n} hidden tray Roblox processes."
+                )));
+            }
+            Err(err) => {
+                self.feedback = Some(Feedback::Error(err));
+            }
+        }
+    }
+
     fn start_auto_rejoin(&mut self, ctx: &egui::Context) {
         if self.active_rejoin.is_some()
+            || self.auto_rejoin_resolving
             || self.pending_bulk_launch.is_some()
             || self.pending_launch.is_some()
         {
             return;
         }
 
-        let parsed_target = match roblox::parse_target(&self.target_input) {
-            Ok(t) => t,
-            Err(err) => {
-                self.feedback = Some(Feedback::Error(err));
-                return;
+        self.sync_resolved_target_cache();
+        let raw_input = self.target_input.trim().to_string();
+        let parsed_target = if let Some(cached) = self.cached_target_for(&raw_input) {
+            ParsedTarget::Direct(cached)
+        } else {
+            match roblox::parse_target(&raw_input) {
+                Ok(t) => t,
+                Err(err) => {
+                    self.feedback = Some(Feedback::Error(err));
+                    return;
+                }
             }
         };
 
@@ -2275,6 +2360,7 @@ impl MultiAccApp {
                 user_id: a.user_id,
                 username: a.username.clone(),
                 cookie: a.cookie.clone(),
+                browser_tracker_id: a.browser_tracker_id.clone(),
                 offline_streak: 0,
                 grace_until: now + REJOIN_GRACE_PERIOD,
                 last_rejoin_at: None,
@@ -2297,6 +2383,8 @@ impl MultiAccApp {
         let client_selection = self.settings.selected_client.clone();
         let custom_exe = self.settings.custom_roblox_exe.clone();
         let resource_limits = self.settings.resource_limits.clone();
+        let shared_sessions = Arc::clone(&self.active_sessions);
+        let needs_share_resolve = matches!(parsed_target, ParsedTarget::ShareLink { .. });
 
         let (tx, rx) = mpsc::channel();
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -2308,6 +2396,7 @@ impl MultiAccApp {
             RejoinMode::OnDisconnect => None,
         };
 
+        self.auto_rejoin_resolving = needs_share_resolve;
         self.active_rejoin = Some(ActiveRejoin {
             rx,
             stop_flag,
@@ -2321,14 +2410,21 @@ impl MultiAccApp {
             RejoinMode::OnDisconnect => "On Disconnect".to_string(),
             RejoinMode::Timer => format!("Timer ({interval_mins}m)"),
         };
-        self.feedback = Some(Feedback::Success(format!(
-            "Auto Rejoin started ({count} account{}, {mode_label}).",
-            if count == 1 { "" } else { "s" }
-        )));
+        if needs_share_resolve {
+            self.feedback = Some(Feedback::Info(
+                "Auto Rejoin: resolving share link...".to_string(),
+            ));
+        } else {
+            self.feedback = Some(Feedback::Success(format!(
+                "Auto Rejoin started ({count} account{}, {mode_label}).",
+                if count == 1 { "" } else { "s" }
+            )));
+        }
 
         thread::spawn(move || {
             run_rejoin_worker(
                 monitored,
+                raw_input,
                 parsed_target,
                 client_selection,
                 custom_exe,
@@ -2336,6 +2432,7 @@ impl MultiAccApp {
                 stagger,
                 mode,
                 interval_mins,
+                shared_sessions,
                 worker_stop,
                 tx,
                 repaint_ctx,
@@ -2344,6 +2441,7 @@ impl MultiAccApp {
     }
 
     fn stop_auto_rejoin(&mut self) {
+        self.auto_rejoin_resolving = false;
         if let Some(active) = &self.active_rejoin {
             active.stop_flag.store(true, Ordering::Relaxed);
             self.feedback = Some(Feedback::Info("Stopping Auto Rejoin...".to_string()));
@@ -2370,13 +2468,44 @@ impl MultiAccApp {
         for event in events {
             match event {
                 RejoinEvent::ResolvingShareLink => {
+                    self.auto_rejoin_resolving = true;
                     self.feedback = Some(Feedback::Info(
                         "Auto Rejoin: resolving share link...".to_string(),
                     ));
                 }
+                RejoinEvent::ShareLinkResolved { raw_input, result } => {
+                    self.auto_rejoin_resolving = false;
+                    match result {
+                        Ok(target) => {
+                            let place_id = target.place_id;
+                            self.cache_resolved_target(&raw_input, target);
+                            if let Some(active) = &self.active_rejoin {
+                                let count = active.monitored_count;
+                                let mode_label = match active.mode {
+                                    RejoinMode::OnDisconnect => "On Disconnect",
+                                    RejoinMode::Timer => "Timer",
+                                };
+                                self.feedback = Some(Feedback::Success(format!(
+                                    "Auto Rejoin active ({count} account{}, {mode_label} · Place {place_id}).",
+                                    if count == 1 { "" } else { "s" }
+                                )));
+                            }
+                        }
+                        Err(err) => {
+                            self.feedback =
+                                Some(Feedback::Error(format!("Auto Rejoin: {err}")));
+                        }
+                    }
+                }
                 RejoinEvent::PresenceUpdate(map) => {
                     self.last_presence_refresh = Some(Instant::now());
                     self.presence.extend(map);
+                }
+                RejoinEvent::SessionReplaced(rec) => {
+                    self.record_history_entry(rec);
+                }
+                RejoinEvent::SessionExited(rec) => {
+                    self.handle_completed_session(rec, false);
                 }
                 RejoinEvent::Relaunching { user_id, username } => {
                     self.launching_user_id = Some(user_id);
@@ -2389,13 +2518,9 @@ impl MultiAccApp {
                     user_id,
                     username,
                     place_id,
-                    child,
                 } => {
                     self.launching_user_id = None;
                     self.session_states.insert(user_id, SessionState::Valid);
-                    if let Some(child) = child {
-                        self.track_active_session(user_id, username.clone(), place_id, child);
-                    }
                     if let Some(active) = &mut self.active_rejoin {
                         active.rejoin_count = active.rejoin_count.saturating_add(1);
                     }
@@ -2448,6 +2573,7 @@ impl MultiAccApp {
                 }
                 RejoinEvent::Stopped { reason, error } => {
                     stopped = true;
+                    self.auto_rejoin_resolving = false;
                     if let Some(msg) = reason {
                         self.feedback = if error {
                             Some(Feedback::Error(msg))
@@ -2463,11 +2589,13 @@ impl MultiAccApp {
 
         if disconnected && !stopped {
             stopped = true;
+            self.auto_rejoin_resolving = false;
             self.feedback = Some(Feedback::Info("Auto Rejoin stopped.".to_string()));
         }
 
         if stopped {
             self.active_rejoin = None;
+            self.auto_rejoin_resolving = false;
             self.launching_user_id = None;
         }
     }
@@ -2479,16 +2607,55 @@ impl MultiAccApp {
         place_id: u64,
         child: std::process::Child,
     ) {
-        self.active_sessions.push(ActiveSession {
-            account_id,
-            username,
-            place_id,
-            started_at: history::unix_secs_now(),
-            started_instant: Instant::now(),
-            child,
-            seen_visible_window: false,
-            hidden_since: None,
-        });
+        let started_ms = window_mgr::process_created_ms(child.id());
+        if let Ok(mut state) = self.active_sessions.lock() {
+            state.recently_exited.remove(&account_id);
+            state.sessions.push(ActiveSession {
+                account_id,
+                username,
+                place_id,
+                started_at: history::unix_secs_now(),
+                started_ms,
+                started_instant: Instant::now(),
+                child,
+                seen_visible_window: false,
+                hidden_since: None,
+                log_path: None,
+            });
+        }
+    }
+
+    fn handle_completed_session(&mut self, rec: SessionRecord, closed_from_tray: bool) {
+        let is_drop = rec.outcome == SessionOutcome::UnexpectedDrop;
+        let account_id = rec.account_id;
+        let username = rec.username.clone();
+        let place_id = rec.place_id;
+        let exit_code = rec.exit_code;
+        let duration_secs = rec.duration_secs;
+        self.record_history_entry(rec);
+
+        if closed_from_tray {
+            let label = self.account_status_label(account_id, &username);
+            self.feedback = Some(Feedback::Info(format!(
+                "Closed tray Roblox process for {label}."
+            )));
+        } else if is_drop {
+            let label = self.account_status_label(account_id, &username);
+            let duration = history::format_duration(duration_secs);
+            let code_part = match exit_code {
+                Some(c) => format!("code {c} · "),
+                None => String::new(),
+            };
+            self.feedback = Some(Feedback::Error(format!(
+                "Unexpected drop: {label} ({code_part}{duration})"
+            )));
+            self.dispatch_webhook(WebhookEvent::UnexpectedDrop {
+                account_label: label,
+                place_id,
+                exit_code,
+                duration,
+            });
+        }
     }
 
     fn record_history_entry(&mut self, record: SessionRecord) {
@@ -2521,7 +2688,12 @@ impl MultiAccApp {
 
     fn poll_active_sessions(&mut self, ctx: &egui::Context) {
         let kill_tray_enabled = self.settings.kill_tray_roblox;
-        if self.active_sessions.is_empty() && !kill_tray_enabled {
+        let has_tracked_sessions = self
+            .active_sessions
+            .lock()
+            .map(|s| !s.sessions.is_empty())
+            .unwrap_or(false);
+        if !has_tracked_sessions && !kill_tray_enabled {
             return;
         }
         match ACTIVE_SESSION_POLL_INTERVAL.checked_sub(self.last_session_poll.elapsed()) {
@@ -2535,97 +2707,135 @@ impl MultiAccApp {
             }
         }
 
-        let mut remaining = Vec::with_capacity(self.active_sessions.len());
         let mut completed = Vec::new();
-        let mut tracked_pids = HashSet::with_capacity(self.active_sessions.len());
+        let mut to_kill_tray = Vec::new();
+        let mut tracked_pids = HashSet::new();
+        let mut needs_log_match = false;
 
-        for mut session in self.active_sessions.drain(..) {
-            let pid = session.child.id();
-            match session.child.try_wait() {
-                Ok(Some(status)) => {
-                    self.seen_visible_roblox_pids.remove(&pid);
-                    self.hidden_roblox_pids.remove(&pid);
-                    let duration_secs = session.started_instant.elapsed().as_secs();
-                    let ended_at = history::unix_secs_now();
-                    let exit_code = status.code();
-                    let outcome = history::classify_exit(exit_code);
-                    completed.push((
-                        SessionRecord {
-                            account_id: session.account_id,
-                            username: session.username,
-                            place_id: session.place_id,
-                            started_at: session.started_at,
-                            ended_at,
-                            duration_secs,
-                            exit_code,
-                            outcome,
-                            note: None,
-                        },
-                        false,
-                    ));
-                }
-                Ok(None) => {
-                    if kill_tray_enabled {
-                        if window_mgr::process_has_visible_window(pid) {
-                            session.seen_visible_window = true;
-                            session.hidden_since = None;
-                            self.seen_visible_roblox_pids.insert(pid);
-                            self.hidden_roblox_pids.remove(&pid);
-                            tracked_pids.insert(pid);
-                            remaining.push(session);
-                        } else if session.seen_visible_window {
-                            let hidden_since =
-                                *session.hidden_since.get_or_insert_with(Instant::now);
-                            if hidden_since.elapsed() >= TRAY_HIDE_GRACE {
-                                let _ = session.child.kill();
-                                let _ = session.child.wait();
-                                self.seen_visible_roblox_pids.remove(&pid);
+        if let Ok(mut guard) = self.active_sessions.lock() {
+            let state = &mut *guard;
+            let mut remaining = Vec::with_capacity(state.sessions.len());
+            for mut session in state.sessions.drain(..) {
+                let pid = session.child.id();
+                match session.child.try_wait() {
+                    Ok(Some(status)) => {
+                        self.seen_visible_roblox_pids.remove(&pid);
+                        self.hidden_roblox_pids.remove(&pid);
+                        state
+                            .recently_exited
+                            .insert(session.account_id, Instant::now());
+                        let duration_secs = session.started_instant.elapsed().as_secs();
+                        let ended_at = history::unix_secs_now();
+                        let exit_code = status.code();
+                        let outcome = history::classify_exit(exit_code);
+                        completed.push((
+                            SessionRecord {
+                                account_id: session.account_id,
+                                username: session.username,
+                                place_id: session.place_id,
+                                started_at: session.started_at,
+                                ended_at,
+                                duration_secs,
+                                exit_code,
+                                outcome,
+                                note: None,
+                            },
+                            false,
+                        ));
+                    }
+                    Ok(None) => {
+                        let current_created_ms = window_mgr::process_created_ms(pid);
+                        if session.started_ms.is_none() {
+                            session.started_ms = current_created_ms;
+                        }
+                        let pid_matches =
+                            window_mgr::same_process(session.started_ms, current_created_ms);
+                        if pid_matches
+                            && session.log_path.is_none()
+                            && session.started_instant.elapsed() >= LOG_MATCH_INITIAL_DELAY
+                        {
+                            needs_log_match = true;
+                        }
+                        if kill_tray_enabled && pid_matches {
+                            if window_mgr::process_has_visible_window(pid) {
+                                session.seen_visible_window = true;
+                                session.hidden_since = None;
+                                self.seen_visible_roblox_pids
+                                    .insert(pid, session.started_ms.or(current_created_ms));
                                 self.hidden_roblox_pids.remove(&pid);
-                                let duration_secs = session.started_instant.elapsed().as_secs();
-                                let ended_at = history::unix_secs_now();
-                                completed.push((
-                                    SessionRecord {
-                                        account_id: session.account_id,
-                                        username: session.username,
-                                        place_id: session.place_id,
-                                        started_at: session.started_at,
-                                        ended_at,
-                                        duration_secs,
-                                        exit_code: Some(0),
-                                        outcome: SessionOutcome::NormalExit,
-                                        note: Some("Closed from system tray".to_string()),
-                                    },
-                                    true,
-                                ));
+                                tracked_pids.insert(pid);
+                                remaining.push(session);
+                            } else if session.seen_visible_window {
+                                let hidden_since =
+                                    *session.hidden_since.get_or_insert_with(Instant::now);
+                                if hidden_since.elapsed() >= TRAY_HIDE_GRACE {
+                                    self.seen_visible_roblox_pids.remove(&pid);
+                                    self.hidden_roblox_pids.remove(&pid);
+                                    to_kill_tray.push(session);
+                                } else {
+                                    tracked_pids.insert(pid);
+                                    remaining.push(session);
+                                }
                             } else {
                                 tracked_pids.insert(pid);
                                 remaining.push(session);
                             }
                         } else {
-                            tracked_pids.insert(pid);
+                            session.hidden_since = None;
+                            if pid_matches {
+                                tracked_pids.insert(pid);
+                            }
                             remaining.push(session);
                         }
-                    } else {
-                        session.hidden_since = None;
-                        tracked_pids.insert(pid);
-                        remaining.push(session);
+                    }
+                    Err(_) => {
+                        self.seen_visible_roblox_pids.remove(&pid);
+                        self.hidden_roblox_pids.remove(&pid);
                     }
                 }
-                Err(_) => {
-                    self.seen_visible_roblox_pids.remove(&pid);
-                    self.hidden_roblox_pids.remove(&pid);
-                }
             }
+            state.sessions = remaining;
         }
-        self.active_sessions = remaining;
 
-        // Also catch externally launched RobloxPlayerBeta.exe processes hidden in the system tray.
+        if needs_log_match
+            && let Some(logs_dir) = window_mgr::default_roblox_logs_dir()
+        {
+            resolve_missing_session_logs(&self.active_sessions, &logs_dir);
+        }
+
+        for mut session in to_kill_tray {
+            let pid = session.child.id();
+            if !window_mgr::same_process(session.started_ms, window_mgr::process_created_ms(pid)) {
+                continue;
+            }
+            let _ = session.child.kill();
+            let _ = session.child.wait();
+            let duration_secs = session.started_instant.elapsed().as_secs();
+            let ended_at = history::unix_secs_now();
+            completed.push((
+                SessionRecord {
+                    account_id: session.account_id,
+                    username: session.username,
+                    place_id: session.place_id,
+                    started_at: session.started_at,
+                    ended_at,
+                    duration_secs,
+                    exit_code: Some(0),
+                    outcome: SessionOutcome::NormalExit,
+                    note: Some("Closed from system tray".to_string()),
+                },
+                true,
+            ));
+        }
+
+        // Check ALL running RobloxPlayerBeta.exe processes so external or respawned tray
+        // processes without a real visible game window are reliably closed too.
         let mut external_closed = 0usize;
         if kill_tray_enabled {
             if let Ok(all_pids) = window_mgr::list_roblox_pids() {
                 let live_set: HashSet<u32> = all_pids.iter().copied().collect();
                 self.seen_visible_roblox_pids
-                    .retain(|pid| live_set.contains(pid));
+                    .retain(|pid, _| live_set.contains(pid));
                 self.hidden_roblox_pids
                     .retain(|pid, _| live_set.contains(pid));
 
@@ -2633,15 +2843,49 @@ impl MultiAccApp {
                     if tracked_pids.contains(&pid) {
                         continue;
                     }
+                    let current_created_ms = window_mgr::process_created_ms(pid);
                     if window_mgr::process_has_visible_window(pid) {
-                        self.seen_visible_roblox_pids.insert(pid);
+                        self.seen_visible_roblox_pids
+                            .insert(pid, current_created_ms);
                         self.hidden_roblox_pids.remove(&pid);
-                    } else if self.seen_visible_roblox_pids.contains(&pid) {
-                        let hidden_since = *self
-                            .hidden_roblox_pids
-                            .entry(pid)
-                            .or_insert_with(Instant::now);
-                        if hidden_since.elapsed() >= TRAY_HIDE_GRACE
+                    } else {
+                        let seen_same = self
+                            .seen_visible_roblox_pids
+                            .get(&pid)
+                            .copied()
+                            .is_some_and(|tracked| {
+                                window_mgr::same_process(tracked, current_created_ms)
+                            });
+                        if !seen_same {
+                            self.seen_visible_roblox_pids.remove(&pid);
+                        }
+                        let (hidden_since, tracked_created) = match self.hidden_roblox_pids.get(&pid)
+                        {
+                            Some(&(since, tracked))
+                                if window_mgr::same_process(tracked, current_created_ms) =>
+                            {
+                                (since, tracked.or(current_created_ms))
+                            }
+                            _ => {
+                                let now = Instant::now();
+                                self.hidden_roblox_pids
+                                    .insert(pid, (now, current_created_ms));
+                                (now, current_created_ms)
+                            }
+                        };
+                        let required_grace = if seen_same
+                            || window_mgr::process_age(pid)
+                                .is_some_and(|age| age >= TRAY_STARTUP_GRACE)
+                        {
+                            TRAY_HIDE_GRACE
+                        } else {
+                            TRAY_STARTUP_GRACE
+                        };
+                        if hidden_since.elapsed() >= required_grace
+                            && window_mgr::same_process(
+                                tracked_created,
+                                window_mgr::process_created_ms(pid),
+                            )
                             && window_mgr::terminate_process(pid)
                         {
                             self.seen_visible_roblox_pids.remove(&pid);
@@ -2656,36 +2900,7 @@ impl MultiAccApp {
         }
 
         for (rec, closed_from_tray) in completed {
-            let is_drop = rec.outcome == SessionOutcome::UnexpectedDrop;
-            let account_id = rec.account_id;
-            let username = rec.username.clone();
-            let place_id = rec.place_id;
-            let exit_code = rec.exit_code;
-            let duration_secs = rec.duration_secs;
-            self.record_history_entry(rec);
-
-            if closed_from_tray {
-                let label = self.account_status_label(account_id, &username);
-                self.feedback = Some(Feedback::Info(format!(
-                    "Closed tray Roblox process for {label}."
-                )));
-            } else if is_drop {
-                let label = self.account_status_label(account_id, &username);
-                let duration = history::format_duration(duration_secs);
-                let code_part = match exit_code {
-                    Some(c) => format!("code {c} · "),
-                    None => String::new(),
-                };
-                self.feedback = Some(Feedback::Error(format!(
-                    "Unexpected drop: {label} ({code_part}{duration})"
-                )));
-                self.dispatch_webhook(WebhookEvent::UnexpectedDrop {
-                    account_label: label,
-                    place_id,
-                    exit_code,
-                    duration,
-                });
-            }
+            self.handle_completed_session(rec, closed_from_tray);
         }
 
         if external_closed == 1 {
@@ -2875,11 +3090,17 @@ impl MultiAccApp {
             return;
         }
 
-        let parsed_target = match roblox::parse_target(&self.target_input) {
-            Ok(t) => t,
-            Err(err) => {
-                self.feedback = Some(Feedback::Error(err));
-                return;
+        self.sync_resolved_target_cache();
+        let raw_input = self.target_input.trim().to_string();
+        let parsed_target = if let Some(cached) = self.cached_target_for(&raw_input) {
+            ParsedTarget::Direct(cached)
+        } else {
+            match roblox::parse_target(&raw_input) {
+                Ok(t) => t,
+                Err(err) => {
+                    self.feedback = Some(Feedback::Error(err));
+                    return;
+                }
             }
         };
 
@@ -2887,6 +3108,7 @@ impl MultiAccApp {
         let repaint_ctx = ctx.clone();
         let user_id = account.user_id;
         let cookie = account.cookie.clone();
+        let browser_tracker_id = account.browser_tracker_id.clone();
         let username = account.username.clone();
         let status_label = self.account_status_label(user_id, &username);
         let client_selection = self.settings.selected_client.clone();
@@ -2908,6 +3130,7 @@ impl MultiAccApp {
                     let _ = tx.send(LaunchMessage {
                         user_id,
                         username,
+                        raw_input,
                         cleaned_items: None,
                         resolved_target: None,
                         result: Err(err),
@@ -2931,6 +3154,7 @@ impl MultiAccApp {
 
             let result = roblox::launch_account(
                 &cookie,
+                &browser_tracker_id,
                 &target,
                 &client_selection,
                 custom_exe.as_deref(),
@@ -2939,6 +3163,7 @@ impl MultiAccApp {
             let _ = tx.send(LaunchMessage {
                 user_id,
                 username,
+                raw_input,
                 cleaned_items,
                 resolved_target: Some(target),
                 result,
@@ -2962,19 +3187,32 @@ impl MultiAccApp {
             return;
         }
 
-        let parsed_target = match roblox::parse_target(&self.target_input) {
-            Ok(t) => t,
-            Err(err) => {
-                self.feedback = Some(Feedback::Error(err));
-                return;
+        self.sync_resolved_target_cache();
+        let raw_input = self.target_input.trim().to_string();
+        let parsed_target = if let Some(cached) = self.cached_target_for(&raw_input) {
+            ParsedTarget::Direct(cached)
+        } else {
+            match roblox::parse_target(&raw_input) {
+                Ok(t) => t,
+                Err(err) => {
+                    self.feedback = Some(Feedback::Error(err));
+                    return;
+                }
             }
         };
 
-        let queue: Vec<(u64, String, String)> = self
+        let queue: Vec<(u64, String, String, String)> = self
             .accounts
             .iter()
             .filter(|a| self.selected_ids.contains(&a.user_id))
-            .map(|a| (a.user_id, a.username.clone(), a.cookie.clone()))
+            .map(|a| {
+                (
+                    a.user_id,
+                    a.username.clone(),
+                    a.cookie.clone(),
+                    a.browser_tracker_id.clone(),
+                )
+            })
             .collect();
 
         if queue.is_empty() {
@@ -3006,7 +3244,7 @@ impl MultiAccApp {
                 ParsedTarget::ShareLink { code, link_type } => {
                     let _ = tx.send(BulkLaunchEvent::ResolvingShareLink);
                     repaint_ctx.request_repaint();
-                    let (first_id, first_name, first_cookie) = &queue[0];
+                    let (first_id, first_name, first_cookie, _) = &queue[0];
                     match roblox::resolve_share_link(first_cookie, &code, &link_type) {
                         Ok(t) => t,
                         Err(error) => {
@@ -3035,7 +3273,7 @@ impl MultiAccApp {
 
                 match servers::resolve_universe_id(target.place_id) {
                     Ok(universe_id) => {
-                        for (user_id, username, cookie) in &queue {
+                        for (user_id, username, cookie, _) in &queue {
                             if cancel_worker.load(Ordering::Relaxed) {
                                 let _ = tx.send(BulkLaunchEvent::Canceled { launched: 0, total });
                                 repaint_ctx.request_repaint();
@@ -3086,7 +3324,10 @@ impl MultiAccApp {
                 }
             }
 
-            let _ = tx.send(BulkLaunchEvent::TargetResolved(target.clone()));
+            let _ = tx.send(BulkLaunchEvent::TargetResolved {
+                raw_input,
+                target: target.clone(),
+            });
             repaint_ctx.request_repaint();
 
             let mut launched = 0usize;
@@ -3106,7 +3347,9 @@ impl MultiAccApp {
                 }
             }
 
-            for (idx, (user_id, username, cookie)) in queue.into_iter().enumerate() {
+            for (idx, (user_id, username, cookie, browser_tracker_id)) in
+                queue.into_iter().enumerate()
+            {
                 if cancel_worker.load(Ordering::Relaxed) {
                     let _ = tx.send(BulkLaunchEvent::Canceled { launched, total });
                     repaint_ctx.request_repaint();
@@ -3124,6 +3367,7 @@ impl MultiAccApp {
 
                 match roblox::launch_account(
                     &cookie,
+                    &browser_tracker_id,
                     &target,
                     &client_selection,
                     custom_exe.as_deref(),
@@ -3207,17 +3451,21 @@ impl MultiAccApp {
                     Ok(user) => {
                         let user_id = user.user_id;
                         let username = user.username.clone();
-                        let existing_pinned = self
-                            .accounts
-                            .iter()
-                            .find(|a| a.user_id == user_id)
-                            .is_some_and(|a| a.pinned);
+                        let existing_account =
+                            self.accounts.iter().find(|a| a.user_id == user_id);
+                        let existing_pinned = existing_account.is_some_and(|a| a.pinned);
+                        let browser_tracker_id = existing_account
+                            .map(|a| a.browser_tracker_id.trim())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(storage::generate_browser_tracker_id);
                         let record = AccountRecord {
                             user_id,
                             username: user.username,
                             display_name: user.display_name,
                             cookie: msg.cookie,
                             pinned: existing_pinned,
+                            browser_tracker_id,
                         };
 
                         let prev = self.accounts.clone();
@@ -3364,6 +3612,7 @@ impl MultiAccApp {
                     Ok(outcome) => {
                         self.session_states.insert(msg.user_id, SessionState::Valid);
                         if let Some(target) = &msg.resolved_target {
+                            self.cache_resolved_target(&msg.raw_input, target.clone());
                             self.record_recent_launch(ctx, target);
                             if let Some(child) = outcome.child {
                                 self.track_active_session(
@@ -3453,7 +3702,8 @@ impl MultiAccApp {
                 BulkLaunchEvent::ResolvingShareLink => {
                     self.feedback = Some(Feedback::Info("Resolving share link...".to_string()));
                 }
-                BulkLaunchEvent::TargetResolved(target) => {
+                BulkLaunchEvent::TargetResolved { raw_input, target } => {
+                    self.cache_resolved_target(&raw_input, target.clone());
                     self.record_recent_launch(ctx, &target);
                 }
                 BulkLaunchEvent::CheckingAccess { total } => {
@@ -3662,6 +3912,7 @@ impl eframe::App for MultiAccApp {
             self.start_game_metadata_fetch(ui.ctx());
         }
 
+        self.sync_resolved_target_cache();
         self.poll_validation(ui.ctx());
         self.poll_launch(ui.ctx());
         self.poll_bulk_launch(ui.ctx());
@@ -4534,6 +4785,7 @@ impl eframe::App for MultiAccApp {
                     let mut delete_version: Option<String> = None;
                     let mut toggle_isolation = false;
                     let mut toggle_kill_tray = false;
+                    let mut run_kill_tray = false;
                     let mut run_clean_now = false;
                     let mut updated_limits = self.settings.resource_limits.clone();
 
@@ -4795,6 +5047,10 @@ impl eframe::App for MultiAccApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if theme::secondary_pill_button(ui, "Kill Now").clicked() {
+                                        run_kill_tray = true;
+                                    }
                                     let tray_label = if self.settings.kill_tray_roblox {
                                         "On"
                                     } else {
@@ -5050,6 +5306,9 @@ impl eframe::App for MultiAccApp {
                     if toggle_kill_tray {
                         self.toggle_kill_tray_roblox();
                     }
+                    if run_kill_tray {
+                        self.run_kill_tray_now();
+                    }
                     if run_clean_now {
                         self.start_manual_cleanup(ui.ctx());
                     }
@@ -5077,26 +5336,40 @@ impl eframe::App for MultiAccApp {
                     if let Some(active) = &self.active_rejoin {
                         let (dot_rect, _) =
                             ui.allocate_exact_size(Vec2::splat(6.0), egui::Sense::hover());
-                        ui.painter()
-                            .circle_filled(dot_rect.center(), 3.0, p.success);
+                        if self.auto_rejoin_resolving {
+                            ui.painter()
+                                .circle_filled(dot_rect.center(), 3.0, p.accent);
+                            ui.label(
+                                RichText::new("Resolving share link...")
+                                    .color(p.accent)
+                                    .size(11.0),
+                            );
+                        } else {
+                            ui.painter()
+                                .circle_filled(dot_rect.center(), 3.0, p.success);
 
-                        let mut status_text = match active.mode {
-                            RejoinMode::OnDisconnect => {
-                                format!("Watching {} · On Disconnect", active.monitored_count)
+                            let mut status_text = match active.mode {
+                                RejoinMode::OnDisconnect => {
+                                    format!("Watching {} · On Disconnect", active.monitored_count)
+                                }
+                                RejoinMode::Timer => {
+                                    let next_label = match active.next_timer_secs {
+                                        Some(secs) if secs >= 60 => format!("{}m", secs.div_ceil(60)),
+                                        Some(_) => "<1m".to_string(),
+                                        None => "—".to_string(),
+                                    };
+                                    format!(
+                                        "Watching {} · Next in {next_label}",
+                                        active.monitored_count
+                                    )
+                                }
+                            };
+                            if active.rejoin_count > 0 {
+                                status_text
+                                    .push_str(&format!(" · Rejoins: {}", active.rejoin_count));
                             }
-                            RejoinMode::Timer => {
-                                let next_label = match active.next_timer_secs {
-                                    Some(secs) if secs >= 60 => format!("{}m", secs.div_ceil(60)),
-                                    Some(_) => "<1m".to_string(),
-                                    None => "—".to_string(),
-                                };
-                                format!("Watching {} · Next in {next_label}", active.monitored_count)
-                            }
-                        };
-                        if active.rejoin_count > 0 {
-                            status_text.push_str(&format!(" · Rejoins: {}", active.rejoin_count));
+                            ui.label(RichText::new(status_text).color(p.success).size(11.0));
                         }
-                        ui.label(RichText::new(status_text).color(p.success).size(11.0));
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -5872,7 +6145,11 @@ impl eframe::App for MultiAccApp {
 
                 // --- SESSION HISTORY & DROP REPORT COLLAPSIBLE STRIP ---
                 let drop_summary = history::compute_drop_summary(&self.history_records);
-                let active_count = self.active_sessions.len();
+                let active_count = self
+                    .active_sessions
+                    .lock()
+                    .map(|s| s.sessions.len())
+                    .unwrap_or(0);
                 let mut clear_history_clicked = false;
                 ui.horizontal(|ui| {
                     ui.add_space(4.0);
@@ -6936,9 +7213,250 @@ fn sleep_interruptible(duration: Duration, stop: &AtomicBool) -> bool {
     stop.load(Ordering::Relaxed)
 }
 
+struct TrackedSessionSnapshot {
+    account_id: u64,
+    pid: u32,
+    started_ms: Option<i64>,
+    started_instant: Instant,
+    log_path: Option<PathBuf>,
+}
+
+fn read_file_tail(path: &Path, max_bytes: u64) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(max_bytes);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start)).ok()?;
+    }
+    let cap = len.saturating_sub(start).min(max_bytes) as usize;
+    let mut buf = Vec::with_capacity(cap);
+    file.take(max_bytes).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn detect_disconnect_in_log_tail(tail: &str) -> Option<&'static str> {
+    let mut detected: Option<&'static str> = None;
+    for line in tail.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("connection accepted from") {
+            detected = None;
+            continue;
+        }
+        if lower.contains("connection lost") {
+            detected = Some("Connection lost");
+        } else if lower.contains("disconnected from the experience") {
+            detected = Some("Disconnected from the experience");
+        } else if lower.contains("lost connection with reason") {
+            detected = Some("Lost connection with reason");
+        } else if let Some(pos) = lower.find("error code:") {
+            let after = lower[pos + "error code:".len()..].trim_start();
+            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+            let is_zero = !digits.is_empty() && digits.chars().all(|c| c == '0');
+            if !is_zero {
+                detected = Some("Error Code");
+            }
+        }
+    }
+    detected
+}
+
+fn resolve_missing_session_logs(
+    shared_sessions: &Arc<Mutex<SharedSessionState>>,
+    logs_dir: &Path,
+) {
+    let tracked_procs: Vec<window_mgr::TrackedProcess> = {
+        let Ok(mut state) = shared_sessions.lock() else {
+            return;
+        };
+        let mut any_missing = false;
+        let mut procs = Vec::new();
+        for session in &mut state.sessions {
+            let pid = session.child.id();
+            let current_created_ms = window_mgr::process_created_ms(pid);
+            if session.started_ms.is_none() {
+                session.started_ms = current_created_ms;
+            }
+            if !window_mgr::same_process(session.started_ms, current_created_ms) {
+                continue;
+            }
+            if let Some(started_ms) = session.started_ms {
+                if session.log_path.is_none() {
+                    any_missing = true;
+                }
+                procs.push(window_mgr::TrackedProcess { pid, started_ms });
+            }
+        }
+        if !any_missing {
+            return;
+        }
+        procs
+    };
+
+    if tracked_procs.is_empty() {
+        return;
+    }
+
+    let matched = window_mgr::match_roblox_logs(logs_dir, &tracked_procs);
+    if matched.is_empty() {
+        return;
+    }
+
+    if let Ok(mut state) = shared_sessions.lock() {
+        for session in &mut state.sessions {
+            if session.log_path.is_some() {
+                continue;
+            }
+            let pid = session.child.id();
+            if let Some(path) = matched.get(&pid)
+                && window_mgr::same_process(session.started_ms, window_mgr::process_created_ms(pid))
+            {
+                session.log_path = Some(path.clone());
+            }
+        }
+    }
+}
+
+fn session_log_shows_disconnect(session: &TrackedSessionSnapshot) -> bool {
+    if session.started_instant.elapsed() < REJOIN_LOG_GRACE_PERIOD {
+        return false;
+    }
+    if !window_mgr::same_process(
+        session.started_ms,
+        window_mgr::process_created_ms(session.pid),
+    ) {
+        return false;
+    }
+    let Some(log_path) = session.log_path.as_deref() else {
+        return false;
+    };
+    let Some(tail) = read_file_tail(log_path, LOG_TAIL_MAX_BYTES) else {
+        return false;
+    };
+    detect_disconnect_in_log_tail(&tail).is_some()
+}
+
+fn poll_monitored_exits_in_worker(
+    shared_sessions: &Arc<Mutex<SharedSessionState>>,
+    monitored_ids: &HashSet<u64>,
+) -> Vec<SessionRecord> {
+    let mut exited_records = Vec::new();
+    let Ok(mut guard) = shared_sessions.lock() else {
+        return exited_records;
+    };
+    let state = &mut *guard;
+
+    let mut remaining = Vec::with_capacity(state.sessions.len());
+    for mut session in state.sessions.drain(..) {
+        if monitored_ids.contains(&session.account_id) {
+            match session.child.try_wait() {
+                Ok(Some(status)) => {
+                    state
+                        .recently_exited
+                        .insert(session.account_id, Instant::now());
+                    let duration_secs = session.started_instant.elapsed().as_secs();
+                    let ended_at = history::unix_secs_now();
+                    let exit_code = status.code();
+                    let outcome = history::classify_exit(exit_code);
+                    exited_records.push(SessionRecord {
+                        account_id: session.account_id,
+                        username: session.username,
+                        place_id: session.place_id,
+                        started_at: session.started_at,
+                        ended_at,
+                        duration_secs,
+                        exit_code,
+                        outcome,
+                        note: None,
+                    });
+                }
+                Ok(None) => remaining.push(session),
+                Err(_) => {}
+            }
+        } else {
+            remaining.push(session);
+        }
+    }
+    state.sessions = remaining;
+    exited_records
+}
+
+fn terminate_account_sessions(
+    shared_sessions: &Arc<Mutex<SharedSessionState>>,
+    account_id: u64,
+) -> (bool, Vec<SessionRecord>, Vec<SessionRecord>) {
+    let mut extracted = Vec::new();
+    if let Ok(mut state) = shared_sessions.lock() {
+        state.recently_exited.remove(&account_id);
+        let mut remaining = Vec::with_capacity(state.sessions.len());
+        for session in state.sessions.drain(..) {
+            if session.account_id == account_id {
+                extracted.push(session);
+            } else {
+                remaining.push(session);
+            }
+        }
+        state.sessions = remaining;
+    }
+
+    let mut killed_any = false;
+    let mut replaced_records = Vec::new();
+    let mut exited_records = Vec::new();
+
+    for mut session in extracted {
+        match session.child.try_wait() {
+            Ok(Some(status)) => {
+                let duration_secs = session.started_instant.elapsed().as_secs();
+                let ended_at = history::unix_secs_now();
+                let exit_code = status.code();
+                let outcome = history::classify_exit(exit_code);
+                exited_records.push(SessionRecord {
+                    account_id: session.account_id,
+                    username: session.username,
+                    place_id: session.place_id,
+                    started_at: session.started_at,
+                    ended_at,
+                    duration_secs,
+                    exit_code,
+                    outcome,
+                    note: None,
+                });
+            }
+            Ok(None) => {
+                let pid = session.child.id();
+                if !window_mgr::same_process(
+                    session.started_ms,
+                    window_mgr::process_created_ms(pid),
+                ) {
+                    continue;
+                }
+                let _ = session.child.kill();
+                let _ = session.child.wait();
+                killed_any = true;
+                let duration_secs = session.started_instant.elapsed().as_secs();
+                let ended_at = history::unix_secs_now();
+                replaced_records.push(SessionRecord {
+                    account_id: session.account_id,
+                    username: session.username,
+                    place_id: session.place_id,
+                    started_at: session.started_at,
+                    ended_at,
+                    duration_secs,
+                    exit_code: Some(0),
+                    outcome: SessionOutcome::NormalExit,
+                    note: Some("Replaced by Auto Rejoin".to_string()),
+                });
+            }
+            Err(_) => {}
+        }
+    }
+
+    (killed_any, replaced_records, exited_records)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_rejoin_worker(
     mut monitored: Vec<MonitoredAccount>,
+    raw_input: String,
     parsed_target: ParsedTarget,
     client_selection: ClientSelection,
     custom_exe: Option<String>,
@@ -6946,6 +7464,7 @@ fn run_rejoin_worker(
     stagger: Duration,
     mode: RejoinMode,
     interval_mins: u64,
+    shared_sessions: Arc<Mutex<SharedSessionState>>,
     stop: Arc<AtomicBool>,
     tx: mpsc::Sender<RejoinEvent>,
     repaint_ctx: egui::Context,
@@ -6959,14 +7478,12 @@ fn run_rejoin_worker(
             let mut resolved = None;
             let mut last_err = "Failed to resolve share link.".to_string();
             let mut invalid_ids = Vec::new();
+            let mut was_canceled = false;
+
             for acc in &monitored {
                 if stop.load(Ordering::Relaxed) {
-                    let _ = tx.send(RejoinEvent::Stopped {
-                        reason: None,
-                        error: false,
-                    });
-                    repaint_ctx.request_repaint();
-                    return;
+                    was_canceled = true;
+                    break;
                 }
                 match roblox::resolve_share_link(&acc.cookie, &code, &link_type) {
                     Ok(t) => {
@@ -6993,9 +7510,33 @@ fn run_rejoin_worker(
                 monitored.retain(|a| !invalid_ids.contains(&a.user_id));
             }
 
+            if was_canceled || stop.load(Ordering::Relaxed) {
+                let _ = tx.send(RejoinEvent::ShareLinkResolved {
+                    raw_input,
+                    result: Err("Share link resolution canceled.".to_string()),
+                });
+                let _ = tx.send(RejoinEvent::Stopped {
+                    reason: None,
+                    error: false,
+                });
+                repaint_ctx.request_repaint();
+                return;
+            }
+
             match resolved {
-                Some(t) => t,
+                Some(t) => {
+                    let _ = tx.send(RejoinEvent::ShareLinkResolved {
+                        raw_input,
+                        result: Ok(t.clone()),
+                    });
+                    repaint_ctx.request_repaint();
+                    t
+                }
                 None => {
+                    let _ = tx.send(RejoinEvent::ShareLinkResolved {
+                        raw_input,
+                        result: Err(last_err.clone()),
+                    });
                     let _ = tx.send(RejoinEvent::Stopped {
                         reason: Some(format!("Auto Rejoin stopped: {last_err}")),
                         error: true,
@@ -7006,8 +7547,12 @@ fn run_rejoin_worker(
             }
         }
     };
+
     match mode {
         RejoinMode::OnDisconnect => {
+            let rejoin_started_at = Instant::now();
+            let mut last_presence_check = Instant::now();
+
             while !stop.load(Ordering::Relaxed) {
                 if monitored.is_empty() {
                     let _ = tx.send(RejoinEvent::Stopped {
@@ -7021,7 +7566,7 @@ fn run_rejoin_worker(
                     return;
                 }
 
-                if sleep_interruptible(REJOIN_PRESENCE_POLL, &stop) {
+                if sleep_interruptible(REJOIN_LOCAL_CHECK_INTERVAL, &stop) {
                     let _ = tx.send(RejoinEvent::Stopped {
                         reason: None,
                         error: false,
@@ -7030,59 +7575,120 @@ fn run_rejoin_worker(
                     return;
                 }
 
-                let ids: Vec<u64> = monitored.iter().map(|a| a.user_id).collect();
-                let mut presence_map = None;
-                let mut invalid_presence_ids = Vec::new();
-                for acc in &monitored {
-                    match roblox::fetch_presence(&acc.cookie, &ids) {
-                        Ok(map) => {
-                            presence_map = Some(map);
-                            break;
-                        }
-                        Err(err) if is_expired_cookie_error(&err) => {
-                            invalid_presence_ids.push(acc.user_id);
-                            let _ = tx.send(RejoinEvent::AccountInvalid {
-                                user_id: acc.user_id,
-                                username: acc.username.clone(),
-                            });
-                            repaint_ctx.request_repaint();
-                        }
-                        Err(_) => break,
+                let monitored_ids: HashSet<u64> = monitored.iter().map(|a| a.user_id).collect();
+                for rec in poll_monitored_exits_in_worker(&shared_sessions, &monitored_ids) {
+                    let _ = tx.send(RejoinEvent::SessionExited(rec));
+                    repaint_ctx.request_repaint();
+                }
+
+                if let Some(logs_dir) = window_mgr::default_roblox_logs_dir() {
+                    resolve_missing_session_logs(&shared_sessions, &logs_dir);
+                }
+
+                let (snapshots, recently_exited) = match shared_sessions.lock() {
+                    Ok(state) => {
+                        let snaps: Vec<TrackedSessionSnapshot> = state
+                            .sessions
+                            .iter()
+                            .map(|s| TrackedSessionSnapshot {
+                                account_id: s.account_id,
+                                pid: s.child.id(),
+                                started_ms: s.started_ms,
+                                started_instant: s.started_instant,
+                                log_path: s.log_path.clone(),
+                            })
+                            .collect();
+                        (snaps, state.recently_exited.clone())
                     }
-                }
-                if !invalid_presence_ids.is_empty() {
-                    monitored.retain(|a| !invalid_presence_ids.contains(&a.user_id));
-                }
-
-                let Some(map) = presence_map else {
-                    continue;
+                    Err(_) => (Vec::new(), HashMap::new()),
                 };
-
-                let _ = tx.send(RejoinEvent::PresenceUpdate(map.clone()));
-                repaint_ctx.request_repaint();
 
                 let now = Instant::now();
                 let mut due_indices = Vec::new();
-                for (idx, acc) in monitored.iter_mut().enumerate() {
-                    if now < acc.grace_until {
-                        acc.offline_streak = 0;
+                let mut due_set = HashSet::new();
+
+                for (idx, acc) in monitored.iter().enumerate() {
+                    let cooldown_ok = acc
+                        .last_rejoin_at
+                        .is_none_or(|t| now.duration_since(t) >= REJOIN_ACCOUNT_COOLDOWN);
+                    if !cooldown_ok {
                         continue;
                     }
 
-                    match map.get(&acc.user_id).copied() {
-                        Some(PresenceStatus::InGame | PresenceStatus::Studio) => {
-                            acc.offline_streak = 0;
+                    let exited_recently = recently_exited.get(&acc.user_id).is_some_and(|&exited_at| {
+                        exited_at >= rejoin_started_at
+                            && acc.last_rejoin_at.is_none_or(|last| exited_at > last)
+                    });
+                    let log_disconnected = snapshots
+                        .iter()
+                        .filter(|s| s.account_id == acc.user_id)
+                        .any(session_log_shows_disconnect);
+
+                    if exited_recently || log_disconnected {
+                        due_indices.push(idx);
+                        due_set.insert(idx);
+                    }
+                }
+
+                if last_presence_check.elapsed() >= REJOIN_PRESENCE_POLL {
+                    last_presence_check = Instant::now();
+                    let ids: Vec<u64> = monitored.iter().map(|a| a.user_id).collect();
+                    let mut presence_map = None;
+                    let mut invalid_presence_ids = Vec::new();
+                    for acc in &monitored {
+                        match roblox::fetch_presence(&acc.cookie, &ids) {
+                            Ok(map) => {
+                                presence_map = Some(map);
+                                break;
+                            }
+                            Err(err) if is_expired_cookie_error(&err) => {
+                                invalid_presence_ids.push(acc.user_id);
+                                let _ = tx.send(RejoinEvent::AccountInvalid {
+                                    user_id: acc.user_id,
+                                    username: acc.username.clone(),
+                                });
+                                repaint_ctx.request_repaint();
+                            }
+                            Err(_) => break,
                         }
-                        Some(PresenceStatus::Offline | PresenceStatus::Online) => {
-                            acc.offline_streak = acc.offline_streak.saturating_add(1);
-                            let cooldown_ok = acc
-                                .last_rejoin_at
-                                .is_none_or(|t| now.duration_since(t) >= REJOIN_ACCOUNT_COOLDOWN);
-                            if acc.offline_streak >= 2 && cooldown_ok {
-                                due_indices.push(idx);
+                    }
+                    if !invalid_presence_ids.is_empty() {
+                        monitored.retain(|a| !invalid_presence_ids.contains(&a.user_id));
+                        due_indices.clear();
+                        due_set.clear();
+                    }
+
+                    if let Some(map) = presence_map {
+                        let _ = tx.send(RejoinEvent::PresenceUpdate(map.clone()));
+                        repaint_ctx.request_repaint();
+
+                        let now = Instant::now();
+                        for (idx, acc) in monitored.iter_mut().enumerate() {
+                            if due_set.contains(&idx) {
+                                continue;
+                            }
+                            if now < acc.grace_until {
+                                acc.offline_streak = 0;
+                                continue;
+                            }
+
+                            match map.get(&acc.user_id).copied() {
+                                Some(PresenceStatus::InGame | PresenceStatus::Studio) => {
+                                    acc.offline_streak = 0;
+                                }
+                                Some(PresenceStatus::Offline | PresenceStatus::Online) => {
+                                    acc.offline_streak = acc.offline_streak.saturating_add(1);
+                                    let cooldown_ok = acc.last_rejoin_at.is_none_or(|t| {
+                                        now.duration_since(t) >= REJOIN_ACCOUNT_COOLDOWN
+                                    });
+                                    if acc.offline_streak >= 2 && cooldown_ok {
+                                        due_indices.push(idx);
+                                        due_set.insert(idx);
+                                    }
+                                }
+                                Some(PresenceStatus::Unknown) | None => {}
                             }
                         }
-                        Some(PresenceStatus::Unknown) | None => {}
                     }
                 }
 
@@ -7094,6 +7700,7 @@ fn run_rejoin_worker(
                         &client_selection,
                         custom_exe.as_deref(),
                         &resource_limits,
+                        &shared_sessions,
                         stagger,
                         &stop,
                         &tx,
@@ -7159,6 +7766,7 @@ fn run_rejoin_worker(
                     &client_selection,
                     custom_exe.as_deref(),
                     &resource_limits,
+                    &shared_sessions,
                     stagger,
                     &stop,
                     &tx,
@@ -7190,6 +7798,7 @@ fn relaunch_monitored_batch(
     client_selection: &ClientSelection,
     custom_exe: Option<&str>,
     resource_limits: &ResourceLimits,
+    shared_sessions: &Arc<Mutex<SharedSessionState>>,
     stagger: Duration,
     stop: &AtomicBool,
     tx: &mpsc::Sender<RejoinEvent>,
@@ -7212,8 +7821,23 @@ fn relaunch_monitored_batch(
         });
         repaint_ctx.request_repaint();
 
+        let (killed_existing, replaced_records, exited_records) =
+            terminate_account_sessions(shared_sessions, acc.user_id);
+        for rec in replaced_records {
+            let _ = tx.send(RejoinEvent::SessionReplaced(rec));
+            repaint_ctx.request_repaint();
+        }
+        for rec in exited_records {
+            let _ = tx.send(RejoinEvent::SessionExited(rec));
+            repaint_ctx.request_repaint();
+        }
+        if killed_existing && sleep_interruptible(REJOIN_REPLACE_WAIT, stop) {
+            return true;
+        }
+
         match roblox::launch_account(
             &acc.cookie,
+            &acc.browser_tracker_id,
             target,
             client_selection,
             custom_exe,
@@ -7224,11 +7848,28 @@ fn relaunch_monitored_batch(
                 acc.offline_streak = 0;
                 acc.last_rejoin_at = Some(now);
                 acc.grace_until = now + REJOIN_GRACE_PERIOD;
+                if let Some(child) = outcome.child {
+                    let started_ms = window_mgr::process_created_ms(child.id());
+                    if let Ok(mut state) = shared_sessions.lock() {
+                        state.recently_exited.remove(&acc.user_id);
+                        state.sessions.push(ActiveSession {
+                            account_id: acc.user_id,
+                            username: acc.username.clone(),
+                            place_id: target.place_id,
+                            started_at: history::unix_secs_now(),
+                            started_ms,
+                            started_instant: now,
+                            child,
+                            seen_visible_window: false,
+                            hidden_since: None,
+                            log_path: None,
+                        });
+                    }
+                }
                 let _ = tx.send(RejoinEvent::Relaunched {
                     user_id: acc.user_id,
                     username: acc.username.clone(),
                     place_id: target.place_id,
-                    child: outcome.child,
                 });
                 repaint_ctx.request_repaint();
             }
@@ -7262,4 +7903,94 @@ fn relaunch_monitored_batch(
     }
 
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::{LOG_TAIL_MAX_BYTES, detect_disconnect_in_log_tail, read_file_tail};
+
+    #[test]
+    fn log_tail_detects_disconnect_markers() {
+        let err_1025 = "\
+2026-12-23T22:40:00.001Z,0.001,1000,6 [FLog::Output] RobloxPlayerBeta starting
+2026-12-23T22:40:02.500Z,2.500,1000,6 [FLog::Network] Connection accepted from 128.116.1.1:50000
+2026-12-23T22:45:10.000Z,310.0,1000,6 [FLog::Output] Disconnected (Error Code: 1025)";
+        assert_eq!(detect_disconnect_in_log_tail(err_1025), Some("Error Code"));
+
+        let conn_lost = "2026-12-23T22:45:10.000Z,310.0,1000,6 [FLog::Network] Connection lost";
+        assert_eq!(
+            detect_disconnect_in_log_tail(conn_lost),
+            Some("Connection lost")
+        );
+
+        let exp_disc = "Prompt: Disconnected from the experience. Please try again.";
+        assert_eq!(
+            detect_disconnect_in_log_tail(exp_disc),
+            Some("Disconnected from the experience")
+        );
+
+        let lost_reason = "[FLog::Network] Time[123]: Lost connection with reason : Timeout";
+        assert_eq!(
+            detect_disconnect_in_log_tail(lost_reason),
+            Some("Lost connection with reason")
+        );
+    }
+
+    #[test]
+    fn log_tail_ignores_clean_startup_and_post_reconnect_lines() {
+        let clean = "\
+2026-12-23T22:40:00.001Z,0.001,1000,6 [FLog::Output] RobloxPlayerBeta starting
+2026-12-23T22:40:01.000Z,1.000,1000,6 [FLog::Output] Init status Error Code: 0
+2026-12-23T22:40:02.500Z,2.500,1000,6 [FLog::Network] Connection accepted from 128.116.1.1:50000
+2026-12-23T22:40:05.000Z,5.000,1000,6 [FLog::Output] Signal:Disconnect() cleaned up";
+        assert_eq!(detect_disconnect_in_log_tail(clean), None);
+
+        let reconnected = "\
+2026-12-23T22:42:00.000Z,120.0,1000,6 [FLog::Network] Lost connection with reason : Timeout
+2026-12-23T22:42:15.000Z,135.0,1000,6 [FLog::Network] Connection accepted from 128.116.1.2:50001";
+        assert_eq!(detect_disconnect_in_log_tail(reconnected), None);
+    }
+
+    #[test]
+    fn read_tail_limits_window_and_detects_disconnects() -> Result<(), String> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "multiacc_log_test_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+
+        // Oversized log (> 32 KB): old disconnect before tail window is ignored when tail is clean.
+        let mut big_log = String::from("2026-12-23T22:40:00.000Z,0.001,1000,6 Error Code: 1025\n");
+        let filler = "2026-12-23T22:40:01.000Z,1.000,1000,6 [FLog::Output] Normal gameplay tick line\n";
+        while big_log.len() < (LOG_TAIL_MAX_BYTES as usize) + 2048 {
+            big_log.push_str(filler);
+        }
+        let log_a = dir.join("0.650_Player_AAA_last.log");
+        fs::write(&log_a, &big_log).map_err(|e| e.to_string())?;
+
+        let log_b = dir.join("0.650_Player_BBB_last.log");
+        fs::write(
+            &log_b,
+            "2026-12-23T22:40:00.000Z,0.001,2000,6 [FLog::Output] Disconnected (Error Code: 1025)\n",
+        )
+        .map_err(|e| e.to_string())?;
+
+        let tail_a = read_file_tail(&log_a, LOG_TAIL_MAX_BYTES)
+            .ok_or_else(|| "Failed to read tail A".to_string())?;
+        assert_eq!(detect_disconnect_in_log_tail(&tail_a), None);
+
+        let tail_b = read_file_tail(&log_b, LOG_TAIL_MAX_BYTES)
+            .ok_or_else(|| "Failed to read tail B".to_string())?;
+        assert_eq!(detect_disconnect_in_log_tail(&tail_b), Some("Error Code"));
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

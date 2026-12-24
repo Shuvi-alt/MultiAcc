@@ -117,7 +117,11 @@ pub fn delete_installed_version(version: &str) -> Result<(), String> {
 
 pub fn package_subdir(pkg_name: &str) -> Option<&'static str> {
     match pkg_name.to_ascii_lowercase().as_str() {
-        "robloxapp.zip" | "webview2.zip" => Some(""),
+        "robloxapp.zip"
+        | "libraries.zip"
+        | "librariesqt5.zip"
+        | "redist.zip"
+        | "webview2.zip" => Some(""),
         "shaders.zip" => Some("shaders"),
         "ssl.zip" => Some("ssl"),
         "content-avatar.zip" => Some(r"content\avatar"),
@@ -234,7 +238,10 @@ fn run_install(
         .map_err(|err| format!("Failed to create versions directory: {err}"))?;
 
     let final_dir = versions_root.join(&version);
-    if final_dir.join("RobloxPlayerBeta.exe").is_file() {
+    if final_dir.join("RobloxPlayerBeta.exe").is_file()
+        && final_dir.join("AppSettings.xml").is_file()
+        && final_dir.join("RobloxPlayerBeta.dll").is_file()
+    {
         return Ok(Some((version, true)));
     }
 
@@ -512,6 +519,9 @@ cccccccccccccccccccccccccccccccc\r\n\
     #[test]
     fn package_subdir_maps_official_packages_and_skips_installers() {
         assert_eq!(package_subdir("RobloxApp.zip"), Some(""));
+        assert_eq!(package_subdir("Libraries.zip"), Some(""));
+        assert_eq!(package_subdir("LibrariesQt5.zip"), Some(""));
+        assert_eq!(package_subdir("redist.zip"), Some(""));
         assert_eq!(package_subdir("WebView2.zip"), Some(""));
         assert_eq!(package_subdir("shaders.zip"), Some("shaders"));
         assert_eq!(package_subdir("ssl.zip"), Some("ssl"));

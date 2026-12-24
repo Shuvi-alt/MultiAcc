@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reqwest::StatusCode;
@@ -18,7 +17,7 @@ use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::downloader;
 use crate::limits::{self, ResourceLimits};
-use crate::storage::ClientSelection;
+use crate::storage::{self, ClientSelection};
 
 const AUTHENTICATED_USER_URL: &str = "https://users.roblox.com/v1/users/authenticated";
 const AUTH_TICKET_URL: &str = "https://auth.roblox.com/v1/authentication-ticket";
@@ -26,15 +25,15 @@ const PRESENCE_USERS_URL: &str = "https://presence.roblox.com/v1/presence/users"
 const AVATAR_HEADSHOT_URL: &str = "https://thumbnails.roblox.com/v1/users/avatar-headshot";
 const RESOLVE_SHARE_LINK_URL: &str = "https://apis.roblox.com/sharelinks/v1/resolve-link";
 const MODERATION_NOT_APPROVED_URL: &str = "https://usermoderation.roblox.com/v1/not-approved";
+const PLACE_LAUNCHER_BASE: &str = "https://www.roblox.com/Game/PlaceLauncher.ashx?";
 pub(crate) const ROBLOX_ORIGIN: &str = "https://www.roblox.com";
 pub(crate) const ROBLOX_REFERER: &str = "https://www.roblox.com/";
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const MAX_AVATAR_PNG_BYTES: usize = 5 * 1024 * 1024;
+const SHARE_LINK_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub const CHALLENGE_ERROR_MSG: &str = "Human check / verification required (Account locked). Unlock it in your browser and refresh the cookie.";
 pub const SESSION_EXPIRED_ERROR_MSG: &str = "Session expired or human check required.";
-
-static TRACKER_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone)]
 pub struct ValidatedUser {
@@ -261,6 +260,7 @@ pub(crate) fn build_http_client() -> Result<Client, String> {
     Client::builder()
         .user_agent(BROWSER_USER_AGENT)
         .default_headers(default_headers)
+        .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(15))
         .redirect(Policy::none())
         .build()
@@ -674,6 +674,7 @@ pub fn resolve_share_link(
 
     let mut response = client
         .post(RESOLVE_SHARE_LINK_URL)
+        .timeout(SHARE_LINK_HTTP_TIMEOUT)
         .header(COOKIE, cookie_header.clone())
         .header(ORIGIN, ROBLOX_ORIGIN)
         .header(REFERER, ROBLOX_REFERER)
@@ -686,6 +687,7 @@ pub fn resolve_share_link(
         AuthResponseAction::RetryWithCsrf(csrf_token) => {
             response = client
                 .post(RESOLVE_SHARE_LINK_URL)
+                .timeout(SHARE_LINK_HTTP_TIMEOUT)
                 .header(COOKIE, cookie_header)
                 .header(ORIGIN, ROBLOX_ORIGIN)
                 .header(REFERER, ROBLOX_REFERER)
@@ -992,14 +994,100 @@ fn find_newest_version_exe(versions_dir: &Path) -> Option<(SystemTime, PathBuf)>
     best
 }
 
+pub fn new_join_attempt_id() -> String {
+    let mut bytes = [0u8; 16];
+    storage::fill_random_bytes(&mut bytes);
+    // RFC 4122 version 4 and variant 10xx.
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15],
+    )
+}
+
+pub fn verify_build_integrity(exe_path: &Path, is_portable: bool) -> Result<(), String> {
+    if !exe_path.is_file() {
+        return Err("RobloxPlayerBeta.exe was not found at the configured path.".to_string());
+    }
+    let Some(build_dir) = exe_path.parent() else {
+        return Err("Roblox client path is missing its parent build directory.".to_string());
+    };
+
+    let app_settings = build_dir.join("AppSettings.xml");
+    if !app_settings.is_file() {
+        if is_portable {
+            return Err(
+                "Portable Roblox build is incomplete (missing AppSettings.xml). Delete and reinstall this portable version in Client settings."
+                    .to_string(),
+            );
+        }
+        return Err(
+            "Roblox build folder is incomplete (missing AppSettings.xml). Repair or reinstall your Roblox client."
+                .to_string(),
+        );
+    }
+
+    let player_dll = build_dir.join("RobloxPlayerBeta.dll");
+    if is_portable && !player_dll.is_file() {
+        return Err(
+            "Portable Roblox build is incomplete (missing RobloxPlayerBeta.dll). Delete and reinstall this portable version in Client settings."
+                .to_string(),
+        );
+    }
+    if player_dll.is_file()
+        && fs::metadata(&player_dll)
+            .map(|m| m.len() == 0)
+            .unwrap_or(true)
+    {
+        if is_portable {
+            return Err(
+                "Portable Roblox build is corrupted (empty RobloxPlayerBeta.dll). Delete and reinstall this portable version in Client settings."
+                    .to_string(),
+            );
+        }
+        return Err(
+            "Roblox build folder is corrupted (empty RobloxPlayerBeta.dll). Repair or reinstall your Roblox client."
+                .to_string(),
+        );
+    }
+
+    Ok(())
+}
+
 pub fn launch_account(
     cookie: &str,
+    browser_tracker_id: &str,
     target: &LaunchTarget,
     selection: &ClientSelection,
     custom_exe: Option<&str>,
     limits: &ResourceLimits,
 ) -> Result<LaunchOutcome, String> {
     let resolved = resolve_roblox_client(selection, custom_exe)?;
+
+    match &resolved {
+        ResolvedClient::Portable { path, .. } => verify_build_integrity(path, true)?,
+        ResolvedClient::Custom(path) | ResolvedClient::Auto { path, .. } => {
+            verify_build_integrity(path, false)?;
+        }
+        ResolvedClient::UriFallback => {}
+    }
+
     let ticket = generate_auth_ticket(cookie)?;
 
     let now = SystemTime::now()
@@ -1007,31 +1095,27 @@ pub fn launch_account(
         .map_err(|_| "System clock error while preparing launch.".to_string())?;
     let launch_time_ms = now.as_millis();
 
-    let seq = TRACKER_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let seed = (now.as_nanos() as u64)
-        .wrapping_mul(6364136223846793005)
-        .wrapping_add(seq);
-    let tracker_id = 100_000_000_000u64 + (seed % 900_000_000_000u64);
+    let trimmed_tracker = browser_tracker_id.trim();
+    let tracker_id = if trimmed_tracker.len() == 12
+        && trimmed_tracker.bytes().all(|b| b.is_ascii_digit())
+    {
+        trimmed_tracker.to_string()
+    } else {
+        storage::generate_browser_tracker_id()
+    };
 
-    let place_launcher_url = build_place_launcher_url(target, tracker_id);
+    let join_attempt_id = new_join_attempt_id();
+    let place_launcher_url = build_place_launcher_url(target, &tracker_id, &join_attempt_id);
+    let protocol_uri = build_protocol_uri(&ticket, launch_time_ms, &place_launcher_url, &tracker_id);
 
     match resolved {
         ResolvedClient::Custom(exe_path)
         | ResolvedClient::Portable { path: exe_path, .. }
-        | ResolvedClient::Auto { path: exe_path, .. } => spawn_roblox_direct(
-            &exe_path,
-            &ticket,
-            &place_launcher_url,
-            tracker_id,
-            launch_time_ms,
-            limits,
-        ),
+        | ResolvedClient::Auto { path: exe_path, .. } => {
+            spawn_roblox_direct(&exe_path, &protocol_uri, limits)
+        }
         ResolvedClient::UriFallback => {
-            let encoded_url = percent_encode(&place_launcher_url);
-            let uri = format!(
-                "roblox-player:1+launchmode:play+gameinfo:{ticket}+launchtime:{launch_time_ms}+placelauncherurl:{encoded_url}+browsertrackerid:{tracker_id}+robloxLocale:en_us+gameLocale:en_us+channel:+LaunchExp:InApp"
-            );
-            open_uri(&uri)?;
+            open_uri(&protocol_uri)?;
             Ok(LaunchOutcome {
                 child: None,
                 limit_warning: None,
@@ -1042,30 +1126,14 @@ pub fn launch_account(
 
 fn spawn_roblox_direct(
     exe_path: &Path,
-    ticket: &str,
-    raw_place_launcher_url: &str,
-    tracker_id: u64,
-    launch_time_ms: u128,
+    protocol_uri: &str,
     limits: &ResourceLimits,
 ) -> Result<LaunchOutcome, String> {
     let mut cmd = Command::new(exe_path);
     if let Some(dir) = exe_path.parent() {
         cmd.current_dir(dir);
     }
-    cmd.args([
-        "--app",
-        "-t",
-        ticket,
-        "-j",
-        raw_place_launcher_url,
-        "-b",
-        &tracker_id.to_string(),
-        &format!("--launchtime={launch_time_ms}"),
-        "--rloc",
-        "en_us",
-        "--gloc",
-        "en_us",
-    ]);
+    cmd.arg(protocol_uri);
 
     let child = cmd
         .spawn()
@@ -1238,25 +1306,45 @@ fn is_allowed_cdn_url(url: &str) -> bool {
     host == "tr.rbxcdn.com" || (host.ends_with(".rbxcdn.com") && host.len() > ".rbxcdn.com".len())
 }
 
-fn build_place_launcher_url(target: &LaunchTarget, tracker_id: u64) -> String {
-    if let Some(code) = &target.private_server_link_code {
+fn build_protocol_uri(
+    ticket: &str,
+    launch_time_ms: u128,
+    place_launcher_url: &str,
+    browser_tracker_id: &str,
+) -> String {
+    let encoded_url = percent_encode(place_launcher_url);
+    format!(
+        "roblox-player:1+launchmode:play+gameinfo:{ticket}+launchtime:{launch_time_ms}+placelauncherurl:{encoded_url}+browsertrackerid:{browser_tracker_id}+robloxLocale:en_us+gameLocale:en_us+channel:+LaunchExp:InApp"
+    )
+}
+
+fn build_place_launcher_url(
+    target: &LaunchTarget,
+    browser_tracker_id: &str,
+    join_attempt_id: &str,
+) -> String {
+    let base_query = if let Some(code) = &target.private_server_link_code {
         format!(
-            "https://assetgame.roblox.com/game/PlaceLauncher.ashx?request=RequestPrivateGame&browserTrackerId={tracker_id}&placeId={}&linkCode={}",
+            "request=RequestPrivateGame&browserTrackerId={browser_tracker_id}&placeId={}&linkCode={}",
             target.place_id,
             percent_encode(code)
         )
     } else if let Some(job_id) = &target.game_instance_id {
         format!(
-            "https://assetgame.roblox.com/game/PlaceLauncher.ashx?request=RequestGameJob&browserTrackerId={tracker_id}&placeId={}&gameId={}&isPlayTogetherGame=false",
+            "request=RequestGameJob&browserTrackerId={browser_tracker_id}&placeId={}&gameId={}&isPlayTogetherGame=false",
             target.place_id,
             percent_encode(job_id)
         )
     } else {
         format!(
-            "https://assetgame.roblox.com/game/PlaceLauncher.ashx?request=RequestGame&browserTrackerId={tracker_id}&placeId={}&isPlayTogetherGame=false",
+            "request=RequestGame&browserTrackerId={browser_tracker_id}&placeId={}&isPlayTogetherGame=false",
             target.place_id
         )
-    }
+    };
+
+    format!(
+        "{PLACE_LAUNCHER_BASE}{base_query}&joinAttemptId={join_attempt_id}&joinAttemptOrigin=PlayButton"
+    )
 }
 
 fn percent_encode(input: &str) -> String {
@@ -1343,9 +1431,10 @@ mod tests {
     use super::{
         AuthResponseAction, CHALLENGE_ERROR_MSG, ClientSelection, LaunchTarget, ModerationStatus,
         ParsedTarget, ResolvedClient, SESSION_EXPIRED_ERROR_MSG, build_place_launcher_url,
-        inspect_response_headers, is_allowed_cdn_url, is_session_or_challenge_error,
-        parse_not_approved_response, parse_resolve_link_response, parse_target,
-        resolve_auto_in_roots, resolve_roblox_client,
+        build_protocol_uri, inspect_response_headers, is_allowed_cdn_url,
+        is_session_or_challenge_error, new_join_attempt_id, parse_not_approved_response,
+        parse_resolve_link_response, parse_target, resolve_auto_in_roots, resolve_roblox_client,
+        verify_build_integrity,
     };
 
     fn unique_temp_dir(tag: &str) -> Result<std::path::PathBuf, String> {
@@ -1557,7 +1646,7 @@ mod tests {
 
     #[test]
     fn parse_roblox_player_uri_decodes_placelauncher() -> Result<(), String> {
-        let uri = "roblox-player:1+launchmode:play+gameinfo:TICKET+launchtime:12345+placelauncherurl:https%3A%2F%2Fassetgame.roblox.com%2Fgame%2FPlaceLauncher.ashx%3Frequest%3DRequestGameJob%26browserTrackerId%3D100%26placeId%3D777888%26gameId%3Djob-uuid-42%26isPlayTogetherGame%3Dfalse+browsertrackerid:100";
+        let uri = "roblox-player:1+launchmode:play+gameinfo:TICKET+launchtime:12345+placelauncherurl:https%3A%2F%2Fwww.roblox.com%2FGame%2FPlaceLauncher.ashx%3Frequest%3DRequestGameJob%26browserTrackerId%3D100000000001%26placeId%3D777888%26gameId%3Djob-uuid-42%26isPlayTogetherGame%3Dfalse+browsertrackerid:100000000001+channel:+LaunchExp:InApp";
         let target = parse_target(uri)?;
         assert_eq!(
             target,
@@ -1571,15 +1660,43 @@ mod tests {
     }
 
     #[test]
-    fn place_launcher_url_supports_game_vip_and_job_id() {
+    fn join_attempt_id_is_valid_unique_uuid_v4() {
+        let id1 = new_join_attempt_id();
+        let id2 = new_join_attempt_id();
+        assert_ne!(id1, id2);
+        for id in [&id1, &id2] {
+            let parts: Vec<&str> = id.split('-').collect();
+            assert_eq!(parts.len(), 5);
+            assert_eq!(parts[0].len(), 8);
+            assert_eq!(parts[1].len(), 4);
+            assert_eq!(parts[2].len(), 4);
+            assert_eq!(parts[3].len(), 4);
+            assert_eq!(parts[4].len(), 12);
+            assert!(parts[2].starts_with('4'), "UUID must be version 4: {id}");
+            assert!(
+                matches!(parts[3].as_bytes()[0], b'8' | b'9' | b'a' | b'b'),
+                "UUID must have RFC 4122 variant: {id}"
+            );
+            assert!(parts
+                .iter()
+                .all(|p| p.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))));
+        }
+    }
+
+    #[test]
+    fn place_launcher_url_and_protocol_uri_match_modern_format() {
+        let tracker = "123456789012";
+        let join_id = "11111111-2222-4333-8444-555555555555";
+
         let std_target = LaunchTarget {
             place_id: 111,
             private_server_link_code: None,
             game_instance_id: None,
         };
+        let pub_url = build_place_launcher_url(&std_target, tracker, join_id);
         assert_eq!(
-            build_place_launcher_url(&std_target, 999),
-            "https://assetgame.roblox.com/game/PlaceLauncher.ashx?request=RequestGame&browserTrackerId=999&placeId=111&isPlayTogetherGame=false"
+            pub_url,
+            "https://www.roblox.com/Game/PlaceLauncher.ashx?request=RequestGame&browserTrackerId=123456789012&placeId=111&isPlayTogetherGame=false&joinAttemptId=11111111-2222-4333-8444-555555555555&joinAttemptOrigin=PlayButton"
         );
 
         let job_target = LaunchTarget {
@@ -1588,8 +1705,8 @@ mod tests {
             game_instance_id: Some("abc-123".to_string()),
         };
         assert_eq!(
-            build_place_launcher_url(&job_target, 999),
-            "https://assetgame.roblox.com/game/PlaceLauncher.ashx?request=RequestGameJob&browserTrackerId=999&placeId=111&gameId=abc-123&isPlayTogetherGame=false"
+            build_place_launcher_url(&job_target, tracker, join_id),
+            "https://www.roblox.com/Game/PlaceLauncher.ashx?request=RequestGameJob&browserTrackerId=123456789012&placeId=111&gameId=abc-123&isPlayTogetherGame=false&joinAttemptId=11111111-2222-4333-8444-555555555555&joinAttemptOrigin=PlayButton"
         );
 
         let vip_target = LaunchTarget {
@@ -1598,9 +1715,51 @@ mod tests {
             game_instance_id: None,
         };
         assert_eq!(
-            build_place_launcher_url(&vip_target, 999),
-            "https://assetgame.roblox.com/game/PlaceLauncher.ashx?request=RequestPrivateGame&browserTrackerId=999&placeId=111&linkCode=vip999"
+            build_place_launcher_url(&vip_target, tracker, join_id),
+            "https://www.roblox.com/Game/PlaceLauncher.ashx?request=RequestPrivateGame&browserTrackerId=123456789012&placeId=111&linkCode=vip999&joinAttemptId=11111111-2222-4333-8444-555555555555&joinAttemptOrigin=PlayButton"
         );
+
+        let uri = build_protocol_uri("TICKET_ABC", 1_700_000_000_000, &pub_url, tracker);
+        assert!(uri.starts_with(
+            "roblox-player:1+launchmode:play+gameinfo:TICKET_ABC+launchtime:1700000000000+placelauncherurl:"
+        ));
+        assert!(uri.ends_with(
+            "+browsertrackerid:123456789012+robloxLocale:en_us+gameLocale:en_us+channel:+LaunchExp:InApp"
+        ));
+    }
+
+    #[test]
+    fn build_integrity_check_validates_portable_and_standard_dirs() -> Result<(), String> {
+        let dir = unique_temp_dir("build_integrity")?;
+        let exe = dir.join("RobloxPlayerBeta.exe");
+        let app_settings = dir.join("AppSettings.xml");
+        let dll = dir.join("RobloxPlayerBeta.dll");
+
+        // Missing exe fails.
+        assert!(verify_build_integrity(&exe, true).is_err());
+
+        // Missing AppSettings.xml fails for both portable and standard.
+        fs::write(&exe, b"exe").map_err(|e| e.to_string())?;
+        assert!(verify_build_integrity(&exe, true).is_err());
+        assert!(verify_build_integrity(&exe, false).is_err());
+
+        // With AppSettings.xml but missing DLL: portable fails, non-portable succeeds.
+        fs::write(&app_settings, b"<Settings/>").map_err(|e| e.to_string())?;
+        assert!(verify_build_integrity(&exe, true).is_err());
+        assert!(verify_build_integrity(&exe, false).is_ok());
+
+        // Empty DLL fails.
+        fs::write(&dll, b"").map_err(|e| e.to_string())?;
+        assert!(verify_build_integrity(&exe, true).is_err());
+        assert!(verify_build_integrity(&exe, false).is_err());
+
+        // Non-empty DLL succeeds for both.
+        fs::write(&dll, b"dll").map_err(|e| e.to_string())?;
+        assert!(verify_build_integrity(&exe, true).is_ok());
+        assert!(verify_build_integrity(&exe, false).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]

@@ -2,12 +2,59 @@ use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
 
 use crate::crypto;
 use crate::limits::ResourceLimits;
 use crate::servers::ServerFindMode;
+
+static FALLBACK_RNG_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn fill_random_bytes(buf: &mut [u8]) {
+    // SAFETY: `BCryptGenRandom` with `None` algorithm handle and `BCRYPT_USE_SYSTEM_PREFERRED_RNG`
+    // writes `buf.len()` CSPRNG bytes into `buf` using Windows' system RNG.
+    if unsafe { BCryptGenRandom(None, buf, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }.is_ok() {
+        return;
+    }
+
+    // Fallback only if BCryptGenRandom fails unexpectedly.
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let pid = std::process::id() as u64;
+    let mut state = nanos ^ (pid << 32) ^ FALLBACK_RNG_SEQ.fetch_add(1, Ordering::Relaxed);
+    for chunk in buf.chunks_mut(8) {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let bytes = state.to_le_bytes();
+        chunk.copy_from_slice(&bytes[..chunk.len()]);
+    }
+}
+
+pub fn generate_browser_tracker_id() -> String {
+    let mut bytes = [0u8; 8];
+    fill_random_bytes(&mut bytes);
+    let value = u64::from_le_bytes(bytes);
+    let id = 100_000_000_000u64 + (value % 900_000_000_000u64);
+    id.to_string()
+}
+
+pub fn ensure_browser_tracker_ids(accounts: &mut [AccountRecord]) -> bool {
+    let mut changed = false;
+    for acc in accounts {
+        if acc.browser_tracker_id.trim().is_empty() {
+            acc.browser_tracker_id = generate_browser_tracker_id();
+            changed = true;
+        }
+    }
+    changed
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct AccountRecord {
@@ -17,6 +64,8 @@ pub struct AccountRecord {
     pub cookie: String,
     #[serde(default)]
     pub pinned: bool,
+    #[serde(default)]
+    pub browser_tracker_id: String,
 }
 
 impl fmt::Debug for AccountRecord {
@@ -26,6 +75,7 @@ impl fmt::Debug for AccountRecord {
             .field("username", &self.username)
             .field("display_name", &self.display_name)
             .field("pinned", &self.pinned)
+            .field("browser_tracker_id", &self.browser_tracker_id)
             .field("cookie", &"[REDACTED]")
             .finish()
     }
@@ -159,8 +209,12 @@ pub fn load_accounts() -> Result<Vec<AccountRecord>, String> {
     };
 
     let plaintext = crypto::decrypt(&ciphertext)?;
-    serde_json::from_slice(&plaintext)
-        .map_err(|_| "Failed to parse stored account data.".to_string())
+    let mut accounts: Vec<AccountRecord> = serde_json::from_slice(&plaintext)
+        .map_err(|_| "Failed to parse stored account data.".to_string())?;
+    if ensure_browser_tracker_ids(&mut accounts) {
+        let _ = save_accounts(&accounts);
+    }
+    Ok(accounts)
 }
 
 pub fn save_accounts(accounts: &[AccountRecord]) -> Result<(), String> {
@@ -219,17 +273,34 @@ mod tests {
     use super::{
         AccountRecord, AppTheme, ClientSelection, DEFAULT_BULK_DELAY_SECS,
         DEFAULT_REJOIN_INTERVAL_MINS, MAX_BULK_DELAY_SECS, MAX_REJOIN_INTERVAL_MINS,
-        MIN_BULK_DELAY_SECS, MIN_REJOIN_INTERVAL_MINS, RejoinMode, Settings, parse_settings,
+        MIN_BULK_DELAY_SECS, MIN_REJOIN_INTERVAL_MINS, RejoinMode, Settings,
+        ensure_browser_tracker_ids, generate_browser_tracker_id, parse_settings,
     };
 
     #[test]
     fn legacy_account_record_deserializes_unpinned() -> Result<(), String> {
         let legacy_json = br#"{"user_id":42,"username":"alt_user","display_name":"Alt","cookie":"secret"}"#;
-        let record: AccountRecord =
+        let mut record: AccountRecord =
             serde_json::from_slice(legacy_json).map_err(|e| e.to_string())?;
         assert_eq!(record.user_id, 42);
         assert_eq!(record.username, "alt_user");
         assert!(!record.pinned);
+        assert!(record.browser_tracker_id.is_empty());
+
+        let mut list = vec![record.clone()];
+        assert!(ensure_browser_tracker_ids(&mut list));
+        let assigned = list[0].browser_tracker_id.clone();
+        assert_eq!(assigned.len(), 12);
+        assert!(assigned.bytes().all(|b| b.is_ascii_digit()));
+        assert!(!assigned.starts_with('0'));
+
+        // Calling again keeps the generated ID stable.
+        assert!(!ensure_browser_tracker_ids(&mut list));
+        assert_eq!(list[0].browser_tracker_id, assigned);
+
+        record.browser_tracker_id = generate_browser_tracker_id();
+        assert_eq!(record.browser_tracker_id.len(), 12);
+        assert!(record.browser_tracker_id.bytes().all(|b| b.is_ascii_digit()));
         Ok(())
     }
 
